@@ -59,3 +59,26 @@ class HistoryTest(unittest.TestCase):
         self.git("merge", "--no-ff", "-m", "merge", "topic")
         self.assertIsNone(self.analyzer._linear_history("2000-01-01"))
         self.assertEqual(self.analyzer.analyze_all_modules(False), self.reference())
+
+    def test_lookups_deduplicate_addresses_and_preserve_filter_order(self):
+        authors = [
+            "First <alice@example.org>",
+            "Second <bob@example.org>",
+            "Alias <ALICE@example.org>",
+            "Local <17+carol@users.noreply.github.com>",
+            "Missing <unresolved@example.org>",
+        ]
+        logins = {"alice@example.org": "Alice", "bob@example.org": "Bob"}
+        self.analyzer.allowed_users = {"alice", "carol"}
+        with patch.object(
+            self.analyzer, "lookup_github_username_via_gh_cli", side_effect=logins.get
+        ) as resolve:
+            self.analyzer._prefetch_usernames(authors)
+            self.analyzer._prefetch_usernames(authors)
+            accepted = [
+                a for a in authors if self.analyzer.should_include_contributor(a)
+            ]
+            self.assertEqual(accepted, [authors[0], authors[2], authors[3]])
+            self.assertEqual(resolve.call_count, 3)
+            self.assertIsNone(self.analyzer.get_github_username(authors[4]))
+            self.assertEqual(resolve.call_count, 3)
