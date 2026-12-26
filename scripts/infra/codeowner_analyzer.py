@@ -348,6 +348,43 @@ class CodeOwnersAnalyzer:
                     )
         return commits
 
+    def _linear_history(self, since_date: str):
+        """Index one Git walk by path for repositories using squash merges."""
+        output = self.run_git_command(
+            [
+                "git",
+                "log",
+                f"--since={since_date}",
+                "--format=%x00%P%n%H|%an|%ae|%ad",
+                "--date=iso",
+                "--name-only",
+                "--no-renames",
+            ]
+        )
+        if not output.startswith("\0"):
+            return None
+
+        history = defaultdict(list)
+        for entry in output.split("\0")[1:]:
+            parents, header, *files = entry.split("\n")
+            # At merges Git simplifies history differently for each path.
+            # Keep the original path-specific log in that case.
+            if " " in parents:
+                return None
+            parts = header.split("|")
+            if len(parts) < 4:
+                continue
+            commit = {
+                "hash": parts[0],
+                "author_name": parts[1],
+                "author_email": parts[2],
+                "date": parts[3],
+            }
+            for path in files:
+                if path:
+                    history[path].append(commit)
+        return history
+
     def get_files_in_module(self, module_path: str) -> List[str]:
         """Get all tracked files in a module."""
         command = ["git", "ls-files", module_path]
@@ -360,7 +397,7 @@ class CodeOwnersAnalyzer:
         return files
 
     def analyze_module_ownership(
-        self, module_path: str
+        self, module_path: str, *, history=None
     ) -> Tuple[Dict[str, Any], List[str]]:
         """Analyze ownership for a specific module."""
         since_date = (datetime.now() - timedelta(days=self.days_back)).strftime(
@@ -373,7 +410,11 @@ class CodeOwnersAnalyzer:
         )
 
         for file_path in files:
-            commits = self.get_file_commits(file_path, since_date)
+            # Preserve Git pathspec semantics for unusual filenames.
+            if history is None or any(c in file_path for c in '*?[:\\"'):
+                commits = self.get_file_commits(file_path, since_date)
+            else:
+                commits = history.get(file_path, ())
 
             for commit in commits:
                 author_key = f"{commit['author_name']} <{commit['author_email']}>"
@@ -468,12 +509,16 @@ class CodeOwnersAnalyzer:
             print(f"\nFound {len(modules)} modules to analyze (excluding 3rdparty/)...")
             print("=" * 50)
 
+        since_date = (datetime.now() - timedelta(days=self.days_back)).strftime(
+            "%Y-%m-%d"
+        )
+        history = self._linear_history(since_date)
         total_modules = len(modules)
         for idx, module in enumerate(modules, 1):
             if verbose:
                 progress = f"[{idx}/{total_modules}]"
                 print(f"{progress} Analyzing module: {module}", end="\r")
-            contributors, files = self.analyze_module_ownership(module)
+            contributors, files = self.analyze_module_ownership(module, history=history)
 
             if not contributors:
                 results[module] = {"owners": [], "files": files, "total_commits": 0}
