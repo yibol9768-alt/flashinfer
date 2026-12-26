@@ -8,7 +8,8 @@ echo "Installing FlashInfer package..."
 pip install -e ..
 
 make clean
-make SPHINXOPTS="-T -v -j ${SPHINX_JOBS:-2}" html
+# Sphinx 8.1 uses one process to resolve references and the rest to write HTML.
+FLASHINFER_SPHINX_WRITE_JOBS="${SPHINX_JOBS:-3}" make SPHINXOPTS='-T -v' html
 
 # Add RunLLM widget to generated HTML files
 echo "Adding RunLLM widget to documentation..."
