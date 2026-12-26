@@ -8,7 +8,7 @@ echo "Installing FlashInfer package..."
 pip install -e ..
 
 make clean
-make SPHINXOPTS='-T -v' html
+make SPHINXOPTS="-T -v -j ${SPHINX_JOBS:-2}" html
 
 # Add RunLLM widget to generated HTML files
 echo "Adding RunLLM widget to documentation..."
