@@ -76,6 +76,7 @@ jobs:
         cache: pip
         cache-dependency-path: |
           docs/requirements.txt
+          requirements.txt
           pyproject.toml
 
     - name: Configuring build Environment
