@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import logging
@@ -409,8 +409,29 @@ def download_artifacts() -> None:
         failed_artifacts: list[str] = []
         try:
             with ThreadPoolExecutor(num_threads) as pool:
-                future_to_name = {}
+                future_to_name: dict[Future[bool], str] = {}
+
+                def collect_completed() -> None:
+                    done, _ = wait(future_to_name, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        artifact_name = future_to_name.pop(fut)
+                        try:
+                            if not fut.result():
+                                failed_artifacts.append(artifact_name)
+                        except Exception as e:
+                            logger.exception(
+                                "Unexpected exception in cubin download task for %s",
+                                artifact_name,
+                            )
+                            failed_artifacts.append(
+                                f"{artifact_name} ({type(e).__name__}: {e})"
+                            )
+
+                # Leave one queued request per worker without keeping an entire
+                # release's Future objects, callbacks and destinations in memory.
                 for name, _ in files_to_download:
+                    if len(future_to_name) >= 2 * num_threads:
+                        collect_completed()
                     source = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, name)
                     local_path = FLASHINFER_CUBIN_DIR / name
                     # Ensure parent directory exists
@@ -421,19 +442,8 @@ def download_artifacts() -> None:
                     fut.add_done_callback(update_pbar_cb)
                     future_to_name[fut] = name
 
-                for fut in as_completed(future_to_name):
-                    artifact_name = future_to_name[fut]
-                    try:
-                        if not fut.result():
-                            failed_artifacts.append(artifact_name)
-                    except Exception as e:
-                        logger.exception(
-                            "Unexpected exception in cubin download task for %s",
-                            artifact_name,
-                        )
-                        failed_artifacts.append(
-                            f"{artifact_name} ({type(e).__name__}: {e})"
-                        )
+                while future_to_name:
+                    collect_completed()
         finally:
             for session in sessions:
                 session.close()
