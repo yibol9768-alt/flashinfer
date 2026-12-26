@@ -130,8 +130,16 @@ jobs:
         with:
           python-version-file: '.python-version'
 
+      - name: Restore compressed cubin payload
+        id: packed
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/cubin-payload.zip
+          key: flashinfer-packed-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flashinfer/artifacts.py') }}
+
       - name: Restore cubin download cache
         id: cubin-cache-restore
+        if: steps.packed.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: flashinfer-cubin/flashinfer_cubin/cubins
@@ -175,16 +183,27 @@ jobs:
           echo "Git commit: $(git rev-parse HEAD)"
           cd flashinfer-cubin
           rm -rf dist build *.egg-info
-          # The backend also lists provider-build requirements (CUTLASS DSL)
-          # that the cubin build never imports; skip the pre-check for them.
-          python -m build --no-isolation --skip-dependency-check --wheel
+          payload="$RUNNER_TEMP/cubin-payload.zip"
+          if [[ -f "$payload" && -f ../scripts/infra/repack_cubins.py ]] &&
+              python ../scripts/infra/repack_cubins.py "$payload"; then
+            echo "Built with verified cached cubins"
+          else
+            # A missing or invalid ZIP must not prevent a normal build.
+            rm -rf dist build *.egg-info
+            # Skip the check for unused provider-build requirements (CUTLASS DSL).
+            python -m build --no-isolation --skip-dependency-check --wheel
+          fi
           ls -lh dist/
           mkdir -p ../dist
           cp dist/*.whl ../dist/
 
       - name: Remove cubin cache lock files
         if: always()
-        run: find flashinfer-cubin/flashinfer_cubin/cubins -type f -name '*.lock' -delete
+        run: |
+          dir=flashinfer-cubin/flashinfer_cubin/cubins
+          if [[ -d "$dir" ]]; then
+            find "$dir" -type f -name '*.lock' -delete
+          fi
 
       - name: Save partial cubin download cache
         if: failure() && steps.build-cubin-wheel.outcome == 'failure' && steps.cubin-cache-restore.outputs.cache-hit != 'true'
@@ -194,11 +213,26 @@ jobs:
           key: flashinfer-cubins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flashinfer/artifacts.py') }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save complete cubin download cache
-        if: steps.build-cubin-wheel.outcome == 'success' && steps.cubin-cache-restore.outputs.cache-hit != 'true'
+        if: steps.build-cubin-wheel.outcome == 'success' && steps.packed.outputs.cache-hit != 'true' && steps.cubin-cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: flashinfer-cubin/flashinfer_cubin/cubins
           key: flashinfer-cubins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flashinfer/artifacts.py') }}
+
+      # Retain the raw cache for partial restores across changes to the pins.
+      # The exact-hit ZIP contains no package code, version or wheel metadata.
+      - name: Copy compressed cubins without recompressing them
+        id: pack
+        if: steps.packed.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: zip -q -U dist/flashinfer_cubin-*.whl 'flashinfer_cubin/cubins/*' --out "$RUNNER_TEMP/cubin-payload.zip"
+
+      - name: Save compressed cubin payload
+        if: steps.pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/cubin-payload.zip
+          key: ${{ steps.packed.outputs.cache-primary-key }}
 
       - name: Upload flashinfer-cubin artifact
         uses: actions/upload-artifact@v4
