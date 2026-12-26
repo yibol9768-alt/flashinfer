@@ -609,6 +609,44 @@ def test_get_checksums_keys_by_full_path(monkeypatch, tmp_path):
     }
 
 
+@pytest.mark.parametrize("workers", [1, 3, 8])
+def test_download_artifacts_bounds_pending_requests(monkeypatch, tmp_path, workers):
+    from flashinfer import artifacts
+
+    payload = b"cubin"
+    digest = hashlib.sha256(payload).hexdigest()
+    files = [(f"pin/file_{i}.cubin", digest) for i in range(49)]
+    monkeypatch.setattr(artifacts, "FLASHINFER_CUBIN_DIR", tmp_path)
+    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda: iter(files))
+    monkeypatch.setenv("FLASHINFER_CUBIN_DOWNLOAD_THREADS", str(workers))
+    monkeypatch.setenv("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", "0")
+
+    sizes = []
+    downloaded = []
+    wait = artifacts.wait
+
+    def track_wait(pending, **kwargs):
+        sizes.append(len(pending))
+        return wait(pending, **kwargs)
+
+    def fetch(source, destination, **kwargs):
+        path = Path(destination)
+        downloaded.append(path.relative_to(tmp_path).as_posix())
+        path.write_bytes(payload)
+        return True
+
+    monkeypatch.setattr(artifacts, "wait", track_wait)
+    monkeypatch.setattr(artifacts, "download_file", fetch)
+    artifacts.download_artifacts()
+    assert max(sizes) == workers * 2
+    assert sorted(downloaded) == sorted(name for name, _ in files)
+
+    sizes.clear()
+    downloaded.clear()
+    artifacts.download_artifacts()
+    assert not sizes and not downloaded
+
+
 def test_download_artifacts_reuses_checksum_verified_cache(monkeypatch, tmp_path):
     """Valid cached artifacts are reused; missing or corrupt files are fetched."""
     from flashinfer import artifacts
