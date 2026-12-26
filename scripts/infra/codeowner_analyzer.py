@@ -12,6 +12,7 @@ import json
 import argparse
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, DefaultDict
@@ -49,9 +50,7 @@ class CodeOwnersAnalyzer:
         self.days_back = days_back
         self.max_depth = max_depth
         self.top_n_owners = top_n_owners
-        self.email_to_github: Dict[
-            str, str
-        ] = {}  # Cache for email to GitHub username mappings
+        self.email_to_github: Dict[str, Optional[str]] = {}
         # Convert allowed users to lowercase for case-insensitive comparison
         self.allowed_users = (
             set(u.lower() for u in allowed_users) if allowed_users else None
@@ -111,10 +110,12 @@ class CodeOwnersAnalyzer:
         """
         email = email.strip().lower()
 
-        # Check if it's already in our cache
-        if email in self.email_to_github:
-            return self.email_to_github[email]
+        if email not in self.email_to_github:
+            self.email_to_github[email] = self._resolve_username(email)
+        return self.email_to_github[email]
 
+    def _resolve_username(self, email: str) -> Optional[str]:
+        """Resolve one normalized address without touching the shared cache."""
         username = None
 
         # GitHub noreply email patterns - can extract directly
@@ -132,10 +133,23 @@ class CodeOwnersAnalyzer:
             # For all other emails, use GitHub CLI to lookup
             username = self.lookup_github_username_via_gh_cli(email)
 
-        # Cache the result (including None to avoid repeated failed lookups)
-        self.email_to_github[email] = username
-
         return username
+
+    def _prefetch_usernames(self, authors):
+        """Fetch each new login once, including failed lookups, in input order."""
+        pending = {}
+        for author in authors:
+            match = re.search(r"<([^>]+)>", author)
+            if match:
+                email = match.group(1).strip().lower()
+                if email not in self.email_to_github:
+                    pending[email] = None
+        if len(pending) < 2:
+            return  # A single cache miss can use the regular lookup path.
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            usernames = pool.map(self._resolve_username, pending)
+            self.email_to_github.update(zip(pending, usernames, strict=True))
 
     def lookup_github_username_via_gh_cli(self, email: str) -> Optional[str]:
         """
@@ -450,21 +464,20 @@ class CodeOwnersAnalyzer:
             if isinstance(commit_hashes, set):
                 data["commits"] = len(commit_hashes)
 
-        # Apply filters: minimum commits and allowed users
-        qualified_contributors = {}
-        for author, data in module_contributors.items():
-            # Check minimum commits
-            commits = data.get("commits", 0)
-            if not isinstance(commits, int) or commits < self.min_commits:
-                continue
+        qualified = {
+            author: data
+            for author, data in module_contributors.items()
+            if isinstance(data["commits"], int) and data["commits"] >= self.min_commits
+        }
+        if self.allowed_users is not None:
+            self._prefetch_usernames(qualified)
+            qualified = {
+                author: data
+                for author, data in qualified.items()
+                if self.should_include_contributor(author)
+            }
 
-            # Check if contributor is in allowed users list
-            if not self.should_include_contributor(author):
-                continue
-
-            qualified_contributors[author] = data
-
-        return qualified_contributors, files
+        return qualified, files
 
     def calculate_ownership_score(
         self, contributor_data: Dict[str, Any], total_commits: int, total_files: int
@@ -526,6 +539,9 @@ class CodeOwnersAnalyzer:
 
             total_commits = sum(data["commits"] for data in contributors.values())
             total_files = len(files)
+
+            if self.allowed_users is None:
+                self._prefetch_usernames(contributors)
 
             # Calculate ownership scores
             scored_contributors = []
