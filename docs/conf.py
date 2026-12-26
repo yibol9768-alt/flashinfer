@@ -1,3 +1,4 @@
+import os
 from typing import Any, List
 
 import flashinfer  # noqa: F401
@@ -84,3 +85,16 @@ html_theme_options = {
     "light_logo": "FlashInfer-white-background.png",
     "dark_logo": "FlashInfer-black-background.png",
 }
+
+
+def _set_html_parallelism(app, env):
+    # Reading in parallel picks inconsistent targets for API objects that
+    # appear in both overview pages and generated autosummary pages. Finish
+    # building the index in source order before starting the HTML workers.
+    jobs = os.environ.get("FLASHINFER_SPHINX_WRITE_JOBS")
+    if jobs and app.builder.format == "html":
+        app.parallel = max(1, int(jobs))
+
+
+def setup(app):
+    app.connect("env-updated", _set_html_parallelism)
